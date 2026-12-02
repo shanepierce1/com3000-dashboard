@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <style>
-/* Layout: summary strip, then one panel per site (problems first), then resets per month. */
+/* Layout: summary strip, then one panel per site (problems first), then outages per month. */
 :root {
   --bg: #f3f5f7; --panel: #ffffff; --line: #dde2e8; --fg: #1b2530; --muted: #5d6b7a;
   --accent: #1f5f8b;
@@ -168,18 +168,18 @@ button.clear.armed { color: var(--bad); border-color: var(--bad); }
   </section>
   </div>
   <section>
-    <h2>Resets per month</h2>
+    <h2>Outages per month</h2>
     <div class="table-wrap"><table id="resets"></table></div>
-    <div class="legend">Card = one card restarted. Whole = the whole COM3000 restarted. "auto" = done by the monitor, "hand" = from the Reset panel.</div>
+    <div class="legend">One outage = a card offline, or the whole COM3000 unreachable, long enough to send an alert (same wait as the alert delay). Short blips that come back before the alert aren't counted.</div>
   </section>
   <section>
-    <h2>Card resets by location</h2>
+    <h2>Outages by card</h2>
     <div class="by-site" id="cardResets"></div>
   </section>
 </div>
 <script>
 // Change this whenever a new index.html goes on GitHub: open copies of the old page see it and reload themselves.
-const PAGE_VER = '2026-11-18a';
+const PAGE_VER = '2026-12-02a';
 // ---- Settings ----------------------------------------------------------
 // The ntfy topic the site PCs send status reports to: your alerts topic + "-status".
 const TOPIC = 'com3000-alerts-x7q4m2-status';
@@ -228,7 +228,7 @@ function clockOff(r) {
 }
 function monthKey(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); }
 function monthName(k) { const [y, m] = k.split('-'); return new Date(+y, +m - 1, 1).toLocaleString([], { month: 'short', year: 'numeric' }); }
-function resetsIn(r, k) { const x = (r.resets || {})[k] || {}; return { card: (x.ca || 0) + (x.ch || 0), whole: (x.wa || 0) + (x.wh || 0), x }; }
+function resetsIn(r, k) { const x = (r.outages || {})[k] || {}; return { card: x.c || 0, whole: x.w || 0, x }; }
 
 // newest monitor version any location reports - older ones are flagged
 let newestVer = '';
@@ -238,8 +238,8 @@ function renderSite(r) {
   const cards = (r.cards || []).map(cd => {
     const cls = !cd.up ? 'down' : (cd.out ? 'some' : '');
     const txt = !cd.up ? 'offline' : (cd.out ? cd.out + ' of ' + cd.n + ' out' : cd.n + ' ch OK');
-    const rs = (r.slotResets || {})[cd.s] || 0;
-    const rsTxt = rs ? ` <span class="rs" title="Card resets this month">↻${rs}</span>` : '';
+    const rs = (r.slotOut || {})[cd.s] || 0;
+    const rsTxt = rs ? ` <span class="rs" title="Times this card went out this month">${rs}× out</span>` : '';
     return `<span class="card ${cls}" title="${esc(cd.ip)}">Slot ${esc(cd.s)} · ${txt}${rsTxt}</span>`;
   }).join('');
   let out = '';
@@ -251,10 +251,10 @@ function renderSite(r) {
   const thisMonth = resetsIn(r, monthKey(new Date()));
   const resetTxt = thisMonth.card || thisMonth.whole
     ? `${thisMonth.card} card, ${thisMonth.whole} whole COM3000` : 'none';
-  const what = x => x.k === 'whole' ? 'Whole COM3000' + (x.h === 'auto' && x.s ? (x.s === 'page' ? ' (page down)' : ' (slot ' + esc(x.s) + ' missing)') : '') : 'Card slot ' + esc(x.s);
-  const recent = (r.recent || []).slice().reverse();
-  const lastTxt = recent.length
-    ? `<ul class="resets">${recent.map(x => `<li><span>${what(x)}</span><span class="how ${x.h}">${x.h === 'auto' ? 'automatic' : 'by hand'}</span><span class="when">${clock(Date.parse(x.t))}</span></li>`).join('')}</ul>`
+  const what = x => x.k === 'com' ? 'Whole COM3000' : 'Card slot ' + esc(x.s);
+  const recent = (r.outRecent || []).slice().reverse();
+  const lastTxt = !r.outages ? 'shows after this location updates'
+    : recent.length ? `<ul class="resets">${recent.map(x => `<li><span>${what(x)}</span><span class="when">${clock(Date.parse(x.t))}</span></li>`).join('')}</ul>`
     : '—';
   let extra = '';
   const removable = stale || r.page === 'off';
@@ -274,8 +274,8 @@ function renderSite(r) {
         ${(a => a ? `<dt>Last alert</dt><dd>${esc(a.title)}, ${ago(a.rx)}</dd>` : '')(lastAlert(r.site))}
         ${clockOff(r)}
         ${r.watched ? `<dt>Watching</dt><dd>${r.watched} channels</dd>` : ''}
-        <dt>Resets this month</dt><dd>${resetTxt}</dd>
-        <dt>Recent resets</dt><dd>${lastTxt}</dd>
+        <dt>Outages this month</dt><dd>${r.outages ? resetTxt : '—'}</dd>
+        <dt>Recent outages</dt><dd>${lastTxt}</dd>
         ${r.epgBad && r.page !== 'down' && !(r.cards || []).some(c => !c.up) ? `<dt>EPG</dt><dd class="warnc" title="${esc(r.epgBadList)}">${r.epgBad} wrong – run Fix EPG${r.epgBadList ? `<br><span class="eplist">${esc(r.epgBadList)}${r.epgBad > 12 ? ', …' : ''}</span>` : ''}</dd>` : ''}
         <dt>Last backup</dt><dd>${r.backup ? esc(r.backup) : '—'}</dd>
         ${cardSwRow(r)}
@@ -297,21 +297,21 @@ function renderResets(list) {
     let tc = 0, tw = 0;
     const cells = list.map(r => {
       const v = resetsIn(r, k); tc += v.card; tw += v.whole;
+      if (!r.outages) return '<td class="n zero" title="Shows after this location gets the newest com3000-monitor.ps1">—</td>';
       if (!v.card && !v.whole) return '<td class="n zero">0</td>';
-      const tip = `Card: ${v.x.ca || 0} auto, ${v.x.ch || 0} by hand. Whole: ${v.x.wa || 0} auto, ${v.x.wh || 0} by hand.`;
-      return `<td class="n" title="${tip}">${v.card} card · ${v.whole} whole</td>`;
+      return `<td class="n">${v.card} card · ${v.whole} whole</td>`;
     }).join('');
     const tot = tc || tw ? `${tc} card · ${tw} whole` : '0';
     return `<tr><td>${monthName(k)}</td>${cells}<td class="n${tc || tw ? '' : ' zero'}"><b>${tot}</b></td></tr>`;
   }).join('');
-  // every reset since each location started keeping track
+  // every outage since each location started keeping track
   let ac = 0, aw = 0;
   const allCells = list.map(r => {
-    const a = r.allRes;
+    const a = r.allOut;
     if (!a) return '<td class="n zero" title="Shows after this location gets the newest com3000-monitor.ps1">—</td>';
-    ac += a.card || 0; aw += a.whole || 0;
+    ac += a.card || 0; aw += a.com || 0;
     const since = a.since ? `<span class="since">since ${monthName(a.since)}</span>` : '';
-    return a.card || a.whole ? `<td class="n">${a.card} card · ${a.whole} whole${since}</td>` : `<td class="n zero">0${since}</td>`;
+    return a.card || a.com ? `<td class="n">${a.card} card · ${a.com} whole${since}</td>` : `<td class="n zero">0${since}</td>`;
   }).join('');
   const allRow = `<tr class="whole"><td><b>All time</b></td>${allCells}<td class="n"><b>${ac || aw ? `${ac} card · ${aw} whole` : '0'}</b></td></tr>`;
   $('resets').innerHTML = head + rows + allRow;
@@ -324,11 +324,11 @@ function renderCardResets(list) {
   const sorted = list.slice().sort((a, b) => a.site.localeCompare(b.site));
   if (!sorted.length) { $('cardResets').innerHTML = '<div class="empty">No reports yet.</div>'; return; }
   $('cardResets').innerHTML = sorted.map(r => {
-    const sm = r.slotMonths || {};
-    // every card the site has, plus any card that shows up in its reset history
+    const sm = r.slotOutMonths || {};
+    // every card the site has, plus any card that shows up in its outage history
     const slots = new Set((r.cards || []).map(c => String(c.s)));
     for (const k of months) for (const sl of Object.keys(sm[k] || {})) slots.add(sl);
-    const all = r.allRes;
+    const all = r.allOut;
     if (all) for (const sl of Object.keys(all.slots || {})) slots.add(sl);
     const allCell = n => all ? `<td class="n"><b>${n || 0}</b></td>` : '<td class="n zero">—</td>';
     const ipOf = Object.fromEntries((r.cards || []).map(c => [String(c.s), c.ip]));
@@ -342,13 +342,13 @@ function renderCardResets(list) {
     }).join('');
     let wt = 0;
     const wcells = months.map(k => { const v = resetsIn(r, k).whole; wt += v; return cell(v); }).join('');
-    const known = !!r.slotMonths;
+    const known = !!r.slotOutMonths;
     return `<div class="site-resets">
       <h3>${esc(r.site)}</h3>
       <div class="table-wrap"><table>
         <tr><th>Card</th>${months.map(k => `<th>${monthName(k)}</th>`).join('')}<th>6 months</th><th>All time${all && all.since ? `<span class="since">since ${monthName(all.since)}</span>` : ''}</th></tr>
         ${rows || '<tr><td colspan="9" class="zero">No cards reported yet.</td></tr>'}
-        <tr class="whole"><td>Whole COM3000</td>${wcells}<td class="n"><b>${wt}</b></td>${allCell(all && all.whole)}</tr>
+        <tr class="whole"><td>Whole COM3000</td>${wcells}<td class="n"><b>${wt}</b></td>${allCell(all && all.com)}</tr>
       </table></div>
       ${known ? '' : '<div class="legend">Card-by-card counts appear after this location gets the newest com3000-monitor.ps1.</div>'}
     </div>`;

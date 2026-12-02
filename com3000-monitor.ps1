@@ -305,7 +305,7 @@ $LogFile   = Join-Path $ScriptDir 'monitor.log'
 $PauseFile = Join-Path $ScriptDir 'paused-until.txt'
 # Version of this file - shown in Status, the 'monitor installed' alert and on the dashboard,
 # so you can tell which locations still have an older copy.
-$ScriptVersion = '2026-12-02a'
+$ScriptVersion = '2026-12-02b'
 $BackupDir       = Join-Path $env:PUBLIC 'Desktop\COM3000 Backups'
 $DriveTaskName   = 'COM3000 Backup to Google Drive'
 $DriveStatusFile = Join-Path $ScriptDir 'drive-copy-status.txt'
@@ -3061,6 +3061,66 @@ function Initialize-ResetHistory {
     }
     try { Set-Content -Path $ResetHistoryFile -Value $lines -Encoding ASCII } catch {}
 }
+# ---- OUTAGE TALLY (dashboard): every time a card, or the whole COM3000, stays down long enough to alert ----
+$OutageHistoryFile = Join-Path $ScriptDir 'outage-history.csv'
+function Add-OutageHistory([string]$Kind, [string]$Slot) {
+    try {
+        Initialize-OutageHistory
+        Add-Content -Path $OutageHistoryFile -Value ('{0},{1},{2}' -f (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss'), $Kind, ($Slot -replace ',', ' ')) -Encoding ASCII
+    } catch {}
+}
+# First time: fill the tally from the alerts already in the monitor log
+function Initialize-OutageHistory {
+    if (Test-Path $OutageHistoryFile) { return }
+    $lines = New-Object System.Collections.ArrayList; [void]$lines.Add('time,kind,slot'); $comAt = $null
+    foreach ($f in @("$LogFile.old", $LogFile)) {
+        if (-not (Test-Path $f)) { continue }
+        foreach ($l in (Get-Content $f)) {
+            if ($l -notmatch '^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)  ALERT SENT: (.*)$') { continue }
+            $t = "$($Matches[1])T$($Matches[2])"; $x = $Matches[3]
+            if ($x -match '^[^|]*COM3000 unreachable') { [void]$lines.Add("$t,com,"); $comAt = [datetime]$t; continue }
+            if ($x -match '^[^|]*(still down|reminder)') { continue }          # reminders repeat the same outage
+            # cards dropping while the whole COM3000 was down are part of that outage, not their own
+            if ($comAt -and ([datetime]$t - $comAt).TotalMinutes -lt 60) { continue }
+            foreach ($part in ($x -split ' / |\| ')) {
+                if ($part -match 'back online') { continue }
+                if ($part -match 'Card slot ([1-9]\d?) \([\d.]+\) (?:is )?offline') { [void]$lines.Add("$t,card,$($Matches[1])") }
+            }
+        }
+    }
+    try { Set-Content -Path $OutageHistoryFile -Value $lines -Encoding ASCII } catch {}
+}
+# outages per month (12 months), per card per month (6), all time, and the 5 most recent
+function Get-OutageSummary {
+    $months = [ordered]@{}; $recent = @(); $bySlot = @{}; $bySlotMonth = [ordered]@{}
+    $all = [ordered]@{ since = ''; card = 0; com = 0; slots = [ordered]@{} }
+    Initialize-OutageHistory
+    try {
+        if (Test-Path $OutageHistoryFile) {
+            $every = @(Import-Csv $OutageHistoryFile | Where-Object { $_.time -and $_.time.Length -ge 7 })
+            if ($every.Count) { $all.since = $every[0].time.Substring(0, 7) }
+            foreach ($r in $every) { if ($r.kind -eq 'com') { $all.com++ } else { $all.card++; $all.slots["$($r.slot)"] = [int]$all.slots["$($r.slot)"] + 1 } }
+            $cut = (Get-Date).AddMonths(-11).ToString('yyyy-MM')
+            $rows = @($every | Where-Object { $_.time.Substring(0, 7) -ge $cut })
+            foreach ($r in $rows) {
+                $m = $r.time.Substring(0, 7)
+                if (-not $months.Contains($m)) { $months[$m] = [ordered]@{ c = 0; w = 0 } }
+                if ($r.kind -eq 'com') { $months[$m].w++ } else { $months[$m].c++ }
+            }
+            $recent = @($rows | Select-Object -Last 5 | ForEach-Object { [ordered]@{ t = $_.time; k = $_.kind; s = $_.slot } })
+            $thisM = (Get-Date).ToString('yyyy-MM')
+            foreach ($r in @($rows | Where-Object { $_.kind -eq 'card' -and $_.time.Substring(0, 7) -eq $thisM })) { $bySlot["$($r.slot)"] = [int]$bySlot["$($r.slot)"] + 1 }
+            $cut6 = (Get-Date).AddMonths(-5).ToString('yyyy-MM')
+            foreach ($r in @($rows | Where-Object { $_.kind -eq 'card' -and $_.time.Substring(0, 7) -ge $cut6 })) {
+                $m = $r.time.Substring(0, 7)
+                if (-not $bySlotMonth.Contains($m)) { $bySlotMonth[$m] = [ordered]@{} }
+                $bySlotMonth[$m]["$($r.slot)"] = [int]$bySlotMonth[$m]["$($r.slot)"] + 1
+            }
+        }
+    } catch {}
+    return @{ Months = $months; Recent = $recent; BySlot = $bySlot; BySlotMonth = $bySlotMonth; All = $all }
+}
+
 # resets per month for the last 12 months, plus the 5 most recent
 function Get-ResetSummary {
     $months = [ordered]@{}; $recent = @(); $bySlot = @{}; $bySlotMonth = [ordered]@{}
@@ -3108,7 +3168,7 @@ function Send-StatusReport($State, [hashtable]$Info) {
     $sig = "$($Info.Page)|$($Info.Paused)|" + (($Info.Cards | ForEach-Object { "$($_.s):$($_.up):$($_.out)" }) -join ',') + '|' + ((@($Info.Out) | ForEach-Object { "$_" -replace ' - low bitrate \(.*\)$', '' }) -join ',') + "|$($State.epgBad)"
     $last = [datetime]::MinValue; [void][datetime]::TryParse("$($State.statusAt)", $Inv, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$last)
     if ($sig -eq $State.statusSig -and ($now - $last).TotalMinutes -lt 14.5) { return }
-    $sum = Get-ResetSummary
+    $osum = Get-OutageSummary
     $out = @($Info.Out)
     # this location's last alerts (7 days), so the dashboard has them even after ntfy's 12 hours
     $recentAlerts = @()
@@ -3130,7 +3190,7 @@ function Send-StatusReport($State, [hashtable]$Info) {
         # (a card offline makes its EPG lines look wrong - don't show the EPG count until it's back)
         epgBad = $(if ("$($Info.Page)" -ne 'ok' -or @($Info.Cards | Where-Object { -not $_.up }).Count) { 0 } else { [int]$State.epgBad }); epgBadList = "$($State.epgBadList)"; sw = "$($State.cardSw)"; upt = "$($State.cardUp)"
         epgRef = $(if ("$EpgRefreshTime" -match '^\d\d:\d\d$' -and $State.epgRefAt) { [ordered]@{ at = $State.epgRefAt; ok = ($State.epgRefOk -eq 'ok') } } else { $null })
-        resets = $sum.Months; recent = $sum.Recent; slotResets = $sum.BySlot; slotMonths = $sum.BySlotMonth; allRes = $sum.All
+        outages = $osum.Months; outRecent = $osum.Recent; slotOut = $osum.BySlot; slotOutMonths = $osum.BySlotMonth; allOut = $osum.All
         alerts = $recentAlerts
         # the dashboard's shared 'Clear alerts' (passed along so a phone that was closed for days still gets it)
         clr = $(if ($State.clr) { "$($State.clr)" } else { $null })
@@ -3897,9 +3957,9 @@ if ($Uninstall) {
         # tell the dashboard (and the other sites) this site was turned off on purpose
         if ("$StatusReports" -ne 'off') {
             try {
-                $sum = Get-ResetSummary
+                $osum = Get-OutageSummary
                 $rep = [ordered]@{ v = 1; site = $SiteName; pc = $env:COMPUTERNAME; t = (Get-Date).ToString('o'); page = 'off'
-                                   cards = @(); outN = 0; out = @(); resets = $sum.Months; recent = $sum.Recent; slotResets = $sum.BySlot; slotMonths = $sum.BySlotMonth; allRes = $sum.All }
+                                   cards = @(); outN = 0; out = @(); outages = $osum.Months; outRecent = $osum.Recent; slotOut = $osum.BySlot; slotOutMonths = $osum.BySlotMonth; allOut = $osum.All }
                 Send-Ntfy "$NtfyServer/$(Get-StatusTopic)" ([Text.Encoding]::UTF8.GetBytes(($rep | ConvertTo-Json -Depth 6 -Compress))) @{ Title = "status $SiteName"; Priority = 'min'; Tags = 'bar_chart' }
                 $st = Load-State; $st.statusSig = ''; Save-State $st      # report again as soon as it's turned back on
                 Write-Host 'The COM3000 Dashboard now shows this site as "Monitor off".'
@@ -4369,7 +4429,7 @@ function Invoke-DeviceChecks($s, [switch]$Defer) {
             Write-Host ("  {0,-30} {1}" -f $name, $(if ($up) { 'online' } else { 'NOT RESPONDING' })) -ForegroundColor $(if ($up) { 'Gray' } else { 'Red' })
         }
         switch (Update-Item $s $key (-not $up) "$name offline") {
-            'down' { [void]$down.Add($name); [void]$script:CardDownNew.Add($ip) }
+            'down' { [void]$down.Add($name); [void]$script:CardDownNew.Add($ip); $osl = "$($devices[$ip])" -replace '^Card slot ', ''; if ($osl -match '^[1-9]\d?$' -and -not $s.failAlerted) { Add-OutageHistory 'card' $osl } }
             'up'   { [void]$back.Add("$name back online (offline since $($s.alerted[$key]))"); Clear-Item $s $key }
         }
     }
@@ -4408,6 +4468,7 @@ try {
     Write-Log "Check failed ($($state.failCount)): $(Get-CleanError $_)"
     if ($state.failCount -ge $ChecksToAlert -and -not $state.failAlerted) {
         Send-Alert 'COM3000 unreachable' "Can't read the COM3000 page for $MinutesBeforeAlert+ minutes.`n$(Get-CleanError $_)" 'urgent' 'rotating_light'
+        Add-OutageHistory 'com' ''
         $state.failAlerted = $true
         $state.lastSent['page'] = (Get-Date).ToString('o')
     }
