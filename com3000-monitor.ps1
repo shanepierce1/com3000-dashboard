@@ -186,7 +186,21 @@ $Password        = ''
 # This site's answers from "Install COM3000 Monitor" are kept in com3000-settings.ps1
 # next to this script, so replacing this script with a newer version keeps them.
 $SettingsFile = Join-Path (Split-Path -Parent $PSCommandPath) 'com3000-settings.ps1'
-if (Test-Path $SettingsFile) { . $SettingsFile }
+# Settings. A file saved with a mistake (a missing quote, say) would stop every check, so: keep a copy of the
+# last settings that loaded fine, and fall back to it - logged, and alerted once - until the mistake is fixed.
+$script:SettingsError = $null
+if (Test-Path $SettingsFile) {
+    $goodCopy = Join-Path (Split-Path -Parent $SettingsFile) 'com3000-settings.lastgood.ps1'
+    $perr = $null; $ptok = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($SettingsFile, [ref]$ptok, [ref]$perr)
+    if ($perr -and $perr.Count) {
+        $script:SettingsError = "line $($perr[0].Extent.StartLineNumber): $($perr[0].Message)"
+        if (Test-Path $goodCopy) { try { . $goodCopy } catch {} }
+    } else {
+        try { . $SettingsFile; try { Copy-Item $SettingsFile $goodCopy -Force -ErrorAction Stop } catch {} }
+        catch { $script:SettingsError = "$($_.Exception.Message)"; if (Test-Path $goodCopy) { try { . $goodCopy } catch {} } }
+    }
+}
 # 2026-11-14: the low-channel wait went from 3 to 5 hours. Sites still on the old 180 get 300, in the settings file too.
 if ([int]$FewChannelsMinutes -eq 180) {
     $FewChannelsMinutes = 300
@@ -291,7 +305,7 @@ $LogFile   = Join-Path $ScriptDir 'monitor.log'
 $PauseFile = Join-Path $ScriptDir 'paused-until.txt'
 # Version of this file - shown in Status, the 'monitor installed' alert and on the dashboard,
 # so you can tell which locations still have an older copy.
-$ScriptVersion = '2026-11-24b'
+$ScriptVersion = '2026-12-02a'
 $BackupDir       = Join-Path $env:PUBLIC 'Desktop\COM3000 Backups'
 $DriveTaskName   = 'COM3000 Backup to Google Drive'
 $DriveStatusFile = Join-Path $ScriptDir 'drive-copy-status.txt'
@@ -338,10 +352,26 @@ function Send-Ntfy([string]$Url, [byte[]]$Body, [hashtable]$Headers) {
     $resp = $req.GetResponse(); $resp.Close()
 }
 
+# Are alerts on here? (= the monitor's scheduled task exists; "COM3000 Alerts OFF" removes it). Checked once per run.
+function Test-AlertsOn {
+    if ($null -eq $script:AlertsOnCache) {
+        $script:AlertsOnCache = $true
+        # the task list in the registry is readable without admin rights; schtasks is the fallback
+        $key = "Registry::HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\$TaskName"
+        try { if (-not (Test-Path $key -ErrorAction Stop)) { $script:AlertsOnCache = $false } }
+        catch { try { $o = & schtasks.exe /Query /TN $TaskName 2>&1; if ($LASTEXITCODE -ne 0 -and "$o" -notmatch 'denied') { $script:AlertsOnCache = $false } } catch {} }
+    }
+    $script:AlertsOnCache
+}
 function Send-Alert([string]$Title, [string]$Message, [string]$Priority = 'high', [string]$Tags = 'warning', [switch]$LogOnly, [switch]$NoSite) {
     if ($ReadOnly) { return }
     Write-DesktopLog ("{0}`n{1}" -f $Title.ToUpper(), $Message)
     if ($LogOnly) { Write-Log "LOGGED: $Title | $($Message -replace "`n", ' / ')"; return }
+    # Alerts OFF (the monitor task removed): nothing goes to the phones - not even from the Reset panel or
+    # Channel Check - except the install and test alerts, which are asked for on purpose
+    if ($Title -notin 'monitor installed', 'monitor test' -and -not (Test-AlertsOn)) {
+        Write-Log "NOT SENT (alerts are OFF): $Title | $($Message -replace "`n", ' / ')"; return
+    }
     $fullTitle = if ($NoSite) { $Title } else { "$SiteName - $Title" }
     try {
         $bytes = [Text.Encoding]::UTF8.GetBytes($Message)
@@ -470,7 +500,7 @@ function Get-ChannelLabel($c) {
 }
 
 function Load-State {
-    $s = @{ counts = @{}; alerted = @{}; lastSent = @{}; labels = @{}; names = @{}; devices = @{}; missing = @{}; good = @{}; slotOf = @{}; pending = @{}; nvSince = @{}; resetDay = @{}; resetAt = @{}; gnSince = @{}; sysResetDay = ''; sysResetAt = ''; sysResetSlots = ''; sysSkipDay = ''; pdSince = ''; statusSig = ''; statusAt = ''; quiet = @{}; held = @{}; rainSince = ''; rainLast = ''; rainAlerted = ''; updCheckAt = ''; epgBad = 0; epgBadList = ''; epgCheckAt = ''; cardSw = ''; cardUp = ''; swCheckAt = ''; epgRefDay = ''; epgRefFails = 0; epgRefNext = ''; epgRefAt = ''; epgRefOk = ''; lastBackup = ''; netDown = ''; netCycle = ''; netCut = ''; netBootOk = ''; netStep = 0; netStepAt = ''; netReboot = ''; netTried = ''; clr = ''; backupFails = 0; backupAlerted = ''; failCount = 0; failAlerted = $false }
+    $s = @{ counts = @{}; alerted = @{}; lastSent = @{}; labels = @{}; names = @{}; devices = @{}; missing = @{}; good = @{}; slotOf = @{}; pending = @{}; nvSince = @{}; resetDay = @{}; resetAt = @{}; gnSince = @{}; sysResetDay = ''; sysResetAt = ''; sysResetSlots = ''; sysSkipDay = ''; pdSince = ''; statusSig = ''; statusAt = ''; quiet = @{}; held = @{}; rainSince = ''; rainLast = ''; rainAlerted = ''; updCheckAt = ''; epgBad = 0; epgBadList = ''; epgCheckAt = ''; cardSw = ''; cardUp = ''; swCheckAt = ''; epgRefDay = ''; epgRefFails = 0; epgRefNext = ''; epgRefAt = ''; epgRefOk = ''; lastBackup = ''; netDown = ''; netCycle = ''; netCut = ''; netBootOk = ''; netStep = 0; netStepAt = ''; netReboot = ''; netTried = ''; clr = ''; settingsErrAlerted = ''; tsHistoryOn = ''; backupFails = 0; backupAlerted = ''; failCount = 0; failAlerted = $false }
     if (Test-Path $StateFile) {
         try {
             $j = Get-Content $StateFile -Raw | ConvertFrom-Json
@@ -510,6 +540,8 @@ function Load-State {
             $s.netReboot     = [string]$j.netReboot
             $s.netTried      = [string]$j.netTried
             $s.clr           = [string]$j.clr
+            $s.settingsErrAlerted = [string]$j.settingsErrAlerted
+            $s.tsHistoryOn   = [string]$j.tsHistoryOn
             $s.backupAlerted = [string]$j.backupAlerted
             $s.failCount   = [int]$j.failCount
             $s.failAlerted = [bool]$j.failAlerted
@@ -2003,7 +2035,30 @@ function Get-CaptureDevice {
     return ''
 }
 
+# Turn off VLC's "check for updates" (and its first-run privacy question) in this user's VLC settings, so VLC stays
+# quiet even when it's opened from its own icon. Only writes when a change is needed.
+function Disable-VlcUpdateCheck {
+    try {
+        $dir = Join-Path $env:APPDATA 'vlc'; $rc = Join-Path $dir 'vlcrc'
+        $want = [ordered]@{ 'qt-updates-notif' = '0'; 'qt-privacy-ask' = '0' }
+        if (-not (Test-Path $rc)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+            Set-Content -Path $rc -Value (@('[qt] # Qt interface') + @($want.Keys | ForEach-Object { "$_=$($want[$_])" })) -Encoding UTF8
+            return
+        }
+        $t = [IO.File]::ReadAllText($rc); $orig = $t
+        foreach ($k in $want.Keys) {
+            $rx = [regex]('(?m)^#?' + [regex]::Escape($k) + '=.*$')
+            if ($rx.IsMatch($t)) { $t = $rx.Replace($t, "$k=$($want[$k])") }
+            elseif ($t -match '(?m)^\[qt\].*$') { $t = ([regex]'(?m)^\[qt\].*$').Replace($t, { param($m) $m.Value + "`n$k=$($want[$k])" }, 1) }
+            else { $t = $t.TrimEnd() + "`n[qt]`n$k=$($want[$k])`n" }
+        }
+        if ($t -ne $orig) { [IO.File]::WriteAllText($rc, $t, (New-Object Text.UTF8Encoding($true))) }
+    } catch {}
+}
+
 function Start-PickerVlc([string]$Vlc, [int]$Port, [string]$Source = '') {
+    Disable-VlcUpdateCheck
     if (-not $Source) { $Source = "udp://@:$Port" }
     # --avcodec-hw=none: decode in software. Hardware decoding can crash VLC when the stream
     # changes format mid-way (which happens on every channel change, e.g. 720p <-> 1080i).
@@ -2018,7 +2073,7 @@ function Start-PickerVlc([string]$Vlc, [int]$Port, [string]$Source = '') {
         if ($adev) { $cap += "`":dshow-adev=$adev`"" }
         if ("$CaptureSize".Trim() -match '^\d+x\d+$') { $cap += ":dshow-size=$("$CaptureSize".Trim())"; $cap += ':dshow-aspect-ratio=16:9' }
     }
-    $vlcArgs = @($Source) + $cap + @('--network-caching=2000', '--avcodec-hw=none', '--no-qt-video-autoresize',
+    $vlcArgs = @($Source) + $cap + @('--network-caching=2000', '--avcodec-hw=none', '--no-qt-updates-notif', '--no-qt-privacy-ask', '--no-qt-video-autoresize',
                  '--extraintf=http', '--http-host=127.0.0.1', "--http-port=$($PickerVlcCtl.Port)", "--http-password=$($PickerVlcCtl.Password)")
     Start-Process $Vlc -ArgumentList $vlcArgs
 }
@@ -2969,10 +3024,13 @@ function Invoke-SwitchRequest([string]$Url, [string]$User, [string]$Pass, $PostB
 function Test-SystemResetLogin([string]$HostIp, [string]$User, [string]$Pass) {
     [void](Invoke-SwitchRequest "http://$HostIp/config/wreset" $User $Pass)
 }
-# Same as Maintenance > Restart Device > Yes  (POST /config/misc, warm restart)
-function Invoke-SystemReset {
+# Same as Maintenance > Restart Device > Yes  (POST /config/misc, warm restart).
+# -Cool = the same page with its hidden "Force Cool Restart" box ticked (coolstart=on): a deeper restart that also
+# resets the switch hardware. Being tried at the Shop (2026-11-25) after two warm restarts hung COM3000s in the field.
+function Invoke-SystemReset([switch]$Cool) {
     if (-not "$SystemResetHost".Trim()) { throw 'The whole COM3000 reset is not set up (run the installer).' }
-    [void](Invoke-SwitchRequest "http://$SystemResetHost/config/misc" $SystemResetUser (Unprotect-ResetPassword $SystemResetSecret) 'warm=')
+    $body = if ($Cool) { 'coolstart=on&warm=' } else { 'warm=' }      # same order the browser sends the form
+    [void](Invoke-SwitchRequest "http://$SystemResetHost/config/misc" $SystemResetUser (Unprotect-ResetPassword $SystemResetSecret) $body)
 }
 # Quiet the alerts while everything restarts
 # ---- Reset history (for the dashboard's resets-per-month) ----
@@ -3187,11 +3245,14 @@ function Show-ResetPanel {
     $btnSys.Size = New-Object System.Drawing.Size(220, 40); $btnSys.Location = New-Object System.Drawing.Point(12, 6)
     $btnSys.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
     $btnSys.BackColor = [System.Drawing.Color]::FromArgb(250, 215, 215)
-    $sysNote = New-Object System.Windows.Forms.Label; $sysNote.AutoSize = $true; $sysNote.Location = New-Object System.Drawing.Point(242, 18)
+    $sysNote = New-Object System.Windows.Forms.Label; $sysNote.AutoSize = $true; $sysNote.Location = New-Object System.Drawing.Point(242, 6)
+    # deeper restart (WebStaX's hidden "Force Cool Restart") - for testing at the Shop
+    $chkCool = New-Object System.Windows.Forms.CheckBox; $chkCool.AutoSize = $true; $chkCool.Location = New-Object System.Drawing.Point(244, 26)
+    $chkCool.Text = 'Force cool restart (deeper - also resets the switch hardware)'
     if (-not "$SystemResetHost".Trim()) { $btnSys.Enabled = $false; $sysNote.Text = '(not set up - run the installer, question 14)' }
     else { $sysNote.Text = 'Restarts every card - all channels go off for a few minutes.' }
     $lblUpd = New-Object System.Windows.Forms.Label; $lblUpd.AutoSize = $true; $lblUpd.Location = New-Object System.Drawing.Point(12, 56); $lblUpd.ForeColor = [System.Drawing.Color]::Gray
-    $bottom.Controls.AddRange(@($btnSys, $sysNote, $lblUpd))
+    $bottom.Controls.AddRange(@($btnSys, $sysNote, $chkCool, $lblUpd))
     $f.Controls.Add($grid); $f.Controls.Add($hdr); $f.Controls.Add($bottom)
 
     $tiles = @{}
@@ -3241,14 +3302,15 @@ function Show-ResetPanel {
     }
 
     $btnSys.Add_Click({
-        $a = [System.Windows.Forms.MessageBox]::Show($f, "Reset the WHOLE COM3000?`n`nEvery card restarts and ALL channels go off the TVs for several minutes.", 'COM3000 Reset', 'YesNo', 'Warning', 'Button2')
+        $kind = if ($chkCool.Checked) { 'COOL restart' } else { 'warm restart' }
+        $a = [System.Windows.Forms.MessageBox]::Show($f, "Reset the WHOLE COM3000 ($kind)?`n`nEvery card restarts and ALL channels go off the TVs for several minutes.", 'COM3000 Reset', 'YesNo', 'Warning', 'Button2')
         if ($a -ne 'Yes') { return }
-        try { Invoke-SystemReset } catch { & $msg "Could not send the reset:`n$(Get-CleanError $_)" 'Error'; return }
+        try { Invoke-SystemReset -Cool:($chkCool.Checked) } catch { & $msg "Could not send the reset:`n$(Get-CleanError $_)" 'Error'; return }
         Set-ResetPause 10
         $st.SysReset = Get-Date
         foreach ($k in @($tiles.Keys)) { $st.Resetting[$k] = Get-Date }
-        Write-Log 'Whole COM3000 reset sent by hand'; Add-ResetHistory 'whole' '' 'hand'
-        Send-Alert 'COM3000 reset (by hand)' "The whole COM3000 was reset from $env:COMPUTERNAME. All channels will be off for several minutes. Alerts are paused 10 minutes while it restarts." 'high' 'arrows_counterclockwise'
+        Write-Log "Whole COM3000 reset sent by hand ($kind)"; Add-ResetHistory 'whole' '' 'hand'
+        Send-Alert 'COM3000 reset (by hand)' "The whole COM3000 was reset ($kind) from $env:COMPUTERNAME. All channels will be off for several minutes. Alerts are paused 10 minutes while it restarts." 'high' 'arrows_counterclockwise'
     })
 
     # refresh loop: read the Overview page and check every card, both in the background
@@ -4056,6 +4118,54 @@ if ($ReportNow) {
 }
 
 if ($script:MassChangeNote) { Write-Log $script:MassChangeNote }
+if ($script:SettingsError) {
+    Write-Log "COM3000 Settings has a mistake ($($script:SettingsError)) - using the last good settings until it's fixed"
+    if (-not $state.settingsErrAlerted) {
+        $state.settingsErrAlerted = (Get-Date).ToString('o')
+        Send-Alert 'settings mistake' "COM3000 Settings on $env:COMPUTERNAME has a mistake ($($script:SettingsError)). The monitor keeps running on the last good settings - open COM3000 Settings and fix it." 'default' 'pencil2'
+    }
+} elseif ($state.settingsErrAlerted) { $state.settingsErrAlerted = '' }
+
+# ---- keep Windows' task history on, so a gap can be explained (off by default on most PCs) ----
+try {
+    if (([Security.Principal.WindowsIdentity]::GetCurrent()).IsSystem -and -not $state.tsHistoryOn) {
+        $null = & wevtutil.exe sl Microsoft-Windows-TaskScheduler/Operational /e:true 2>&1
+        if ($LASTEXITCODE -eq 0) { $state.tsHistoryOn = (Get-Date).ToString('o'); Write-Log 'Turned on Windows task history (to explain any gaps in the checks)' }
+    }
+} catch {}
+
+# ---- if the monitor wasn't running for a while, write down why (restart, sleep, or the task just didn't run) ----
+try {
+    if (([Security.Principal.WindowsIdentity]::GetCurrent()).IsSystem -and (Test-Path $LogFile)) {
+        $hit = Get-Content $LogFile -Tail 60 | Where-Object { $_ -match '^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)  (OK -|Check failed|Paused until|This PC is off the network|Internet |Check took over)' } | Select-Object -Last 1
+        if ($hit) {
+            $prev = [datetime]::ParseExact($hit.Substring(0, 19), 'yyyy-MM-dd HH:mm:ss', $Inv)
+            $gap = (Get-Date) - $prev
+            if ($gap.TotalMinutes -ge 6 -and $gap.TotalDays -lt 30) {
+                $why = @()
+                try { $boot = (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime; if ($boot -gt $prev) { $why += "PC restarted at $($boot.ToString('h:mm tt'))" } } catch {}
+                try {
+                    $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = $prev; EndTime = (Get-Date); Id = 42, 107, 506, 507, 1, 41, 6008, 1074 } -ErrorAction Stop | Sort-Object TimeCreated)
+                    foreach ($e in $ev) {
+                        $w = switch ($e.Id) { 42 { 'went to sleep' } 107 { 'woke up' } 506 { 'went into Modern Standby (screen-off sleep)' } 507 { 'came out of Modern Standby' } 1 { if ($e.ProviderName -match 'Power-Troubleshooter') { 'woke up' } } 41 { 'restarted unexpectedly (power cut or crash)' } 6008 { 'shut down unexpectedly' } 1074 { 'restart was requested' } }
+                        if ($w) { $why += "$w at $($e.TimeCreated.ToString('h:mm tt'))" }
+                    }
+                } catch {}
+                # what the task scheduler says about our task in that time (its history is switched on below)
+                try {
+                    $ts = @(Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-TaskScheduler/Operational'; StartTime = $prev; EndTime = (Get-Date) } -ErrorAction Stop | Where-Object { $_.Message -match [regex]::Escape($TaskName) })
+                    $skip = @($ts | Where-Object { $_.Id -eq 322 }).Count
+                    $kill = @($ts | Where-Object { $_.Id -in 329, 111 })
+                    if ($skip) { $why += "Windows skipped $skip run(s) because an earlier run was still going" }
+                    foreach ($k in $kill) { $why += "Windows stopped a stuck run at $($k.TimeCreated.ToString('h:mm tt'))" }
+                    if (-not $ts.Count) { $why += 'Task Scheduler has no record of starting the task in that time' }
+                } catch {}
+                if (-not $why.Count) { $why = @('the PC stayed on - Windows just did not run the monitor task') }
+                Write-Log "Monitor wasn't running from $($prev.ToString('h:mm tt')) to $((Get-Date).ToString('h:mm tt')) ($([int]$gap.TotalMinutes) min): $((@($why | Select-Object -Unique)) -join '; ')"
+            }
+        }
+    }
+} catch {}
 
 # ---- AEP remote turned on in Settings: set up the no-prompt admin start of Channel Check for whoever is logged on ----
 if ("$AepRemote" -eq 'on' -and "$IrSender" -ne 'itach' -and ([Security.Principal.WindowsIdentity]::GetCurrent()).IsSystem) {
