@@ -179,7 +179,7 @@ button.clear.armed { color: var(--bad); border-color: var(--bad); }
 </div>
 <script>
 // Change this whenever a new index.html goes on GitHub: open copies of the old page see it and reload themselves.
-const PAGE_VER = '2026-12-02a';
+const PAGE_VER = '2026-12-15b';
 // ---- Settings ----------------------------------------------------------
 // The ntfy topic the site PCs send status reports to: your alerts topic + "-status".
 const TOPIC = 'com3000-alerts-x7q4m2-status';
@@ -280,6 +280,8 @@ function renderSite(r) {
         <dt>Last backup</dt><dd>${r.backup ? esc(r.backup) : '—'}</dd>
         ${cardSwRow(r)}
         <dt>Monitor version</dt><dd${!r.ver || r.ver < newestVer ? ' class="warnc"' : ''}>${r.ver ? esc(r.ver) : 'older'}${!r.ver || r.ver < newestVer ? ' – update com3000-monitor.ps1' : ''}</dd>
+        <dt>Auto-reset</dt><dd${r.autoReset && r.autoReset.on ? ' class="warnc"' : ''}>${!r.autoReset ? '— (older monitor)' : (r.autoReset.on ? 'ON – this site can auto-reset' : 'OFF – will never auto-reset')}</dd>
+        ${r.pings ? Object.keys(r.pings).map(nm => { const p = r.pings[nm]; return p.state === 'skip' ? `<dt>${esc(nm)}</dt><dd class="muted" title="Add a ${esc((p.ip||'').replace(/\.\d+$/, '.x'))} address to this PC to watch it">not monitored</dd>` : `<dt>${esc(nm)}</dt><dd${p.state === 'down' ? ' class="warnc"' : ''} title="${esc(p.ip || '')}">${p.state === 'down' ? 'not answering' : 'OK'}</dd>`; }).join('') : ''}
         ${r.epgRef && r.epgRef.at ? `<dt>EPG refresh</dt><dd${r.epgRef.ok ? '' : ' class="warnc"'}>${r.epgRef.ok ? 'Refreshed' : 'Failed'} ${clock(Date.parse(r.epgRef.at) - (r.rx ? Date.parse(r.t) - r.rx : 0))}</dd>` : ''}
       </dl>
       ${removable ? `<div><button type="button" class="remove" data-site="${esc(r.site)}">Remove from dashboard</button></div>` : ''}

@@ -110,6 +110,11 @@ $InternalStreams = @{}
 # the COM3000 Dashboard page reads it. 'on' or 'off'.
 $StatusReports = 'on'
 
+# MASTER SWITCH for every automatic reset. 'on' = the monitor will NEVER send an automatic reset of
+# any kind (single card OR whole COM3000), no matter what the minute settings below say. This is the
+# one setting to trust: when it is 'on', no code path can issue an automatic reset. The Reset panel
+# buttons (a person clicking) still work. 'off' = automatic resets follow the minute settings below.
+$AutoResetsOff = 'on'
 # AUTOMATIC CARD RESET: when a card is still there but ALL its channels have no bitrate for this
 # many minutes, reset that card (at most once per card per day). 0 = off.
 $CardResetMinutes = 0
@@ -125,6 +130,14 @@ $SystemResetUser     = ''
 $SystemResetSecret   = ''      # the password, encrypted for this PC only (never plain text)
 # Reset the whole COM3000 when a card has been MISSING this many minutes (once per day). 0 = off.
 $SystemResetMinutes  = 0
+
+# EXTRA PING ALERTS: other devices to ping every cycle and alert on if they stop answering - up/down only,
+# no firmware or status. Name = address. Uses the same alert delay ($MinutesBeforeAlert) and 'still down'
+# reminders ($ReminderMinutes) as the cards. The PC must be able to reach the address. Example with two:
+# A value can list more than one address (comma-separated): the device counts as UP if ANY of them
+# answers - handy when a card is at one address OR another depending on the site, never both.
+# $PingHosts = @{ 'QAM card' = '192.168.6.2, 192.168.6.18'; 'Streamer' = '192.168.3.200' }
+$PingHosts = @{ 'QAM card' = '192.168.6.2, 192.168.6.18' }
 
 # DAILY BACKUP of the TuneAll "Current Tuning Table" and the EPG list.
 # One file per site, replaced with the latest copy each day.
@@ -305,7 +318,7 @@ $LogFile   = Join-Path $ScriptDir 'monitor.log'
 $PauseFile = Join-Path $ScriptDir 'paused-until.txt'
 # Version of this file - shown in Status, the 'monitor installed' alert and on the dashboard,
 # so you can tell which locations still have an older copy.
-$ScriptVersion = '2026-12-02b'
+$ScriptVersion = '2026-12-15e'
 $BackupDir       = Join-Path $env:PUBLIC 'Desktop\COM3000 Backups'
 $DriveTaskName   = 'COM3000 Backup to Google Drive'
 $DriveStatusFile = Join-Path $ScriptDir 'drive-copy-status.txt'
@@ -500,11 +513,11 @@ function Get-ChannelLabel($c) {
 }
 
 function Load-State {
-    $s = @{ counts = @{}; alerted = @{}; lastSent = @{}; labels = @{}; names = @{}; devices = @{}; missing = @{}; good = @{}; slotOf = @{}; pending = @{}; nvSince = @{}; resetDay = @{}; resetAt = @{}; gnSince = @{}; sysResetDay = ''; sysResetAt = ''; sysResetSlots = ''; sysSkipDay = ''; pdSince = ''; statusSig = ''; statusAt = ''; quiet = @{}; held = @{}; rainSince = ''; rainLast = ''; rainAlerted = ''; updCheckAt = ''; epgBad = 0; epgBadList = ''; epgCheckAt = ''; cardSw = ''; cardUp = ''; swCheckAt = ''; epgRefDay = ''; epgRefFails = 0; epgRefNext = ''; epgRefAt = ''; epgRefOk = ''; lastBackup = ''; netDown = ''; netCycle = ''; netCut = ''; netBootOk = ''; netStep = 0; netStepAt = ''; netReboot = ''; netTried = ''; clr = ''; settingsErrAlerted = ''; tsHistoryOn = ''; backupFails = 0; backupAlerted = ''; failCount = 0; failAlerted = $false }
+    $s = @{ counts = @{}; alerted = @{}; lastSent = @{}; labels = @{}; names = @{}; devices = @{}; missing = @{}; good = @{}; slotOf = @{}; pending = @{}; nvSince = @{}; resetDay = @{}; resetAt = @{}; gnSince = @{}; pingDown = @{}; pingSent = @{}; sysResetDay = ''; sysResetAt = ''; sysResetSlots = ''; sysSkipDay = ''; pdSince = ''; statusSig = ''; statusAt = ''; quiet = @{}; held = @{}; rainSince = ''; rainLast = ''; rainAlerted = ''; updCheckAt = ''; epgBad = 0; epgBadList = ''; epgCheckAt = ''; cardSw = ''; cardUp = ''; swCheckAt = ''; epgRefDay = ''; epgRefFails = 0; epgRefNext = ''; epgRefAt = ''; epgRefOk = ''; lastBackup = ''; netDown = ''; netCycle = ''; netCut = ''; netBootOk = ''; netStep = 0; netStepAt = ''; netReboot = ''; netTried = ''; clr = ''; settingsErrAlerted = ''; tsHistoryOn = ''; backupFails = 0; backupAlerted = ''; failCount = 0; failAlerted = $false }
     if (Test-Path $StateFile) {
         try {
             $j = Get-Content $StateFile -Raw | ConvertFrom-Json
-            foreach ($n in 'counts', 'alerted', 'lastSent', 'labels', 'names', 'devices', 'missing', 'good', 'slotOf', 'pending', 'nvSince', 'resetDay', 'resetAt', 'gnSince', 'quiet', 'held') {
+            foreach ($n in 'counts', 'alerted', 'lastSent', 'labels', 'names', 'devices', 'missing', 'good', 'slotOf', 'pending', 'nvSince', 'resetDay', 'resetAt', 'gnSince', 'pingDown', 'pingSent', 'quiet', 'held') {
                 if ($j.$n) { $j.$n.PSObject.Properties | ForEach-Object { $s[$n][$_.Name] = $(if ($n -eq 'counts' -or $n -eq 'good') { [int]$_.Value } else { [string]$_.Value }) } }
             }
             $s.sysResetDay   = [string]$j.sysResetDay
@@ -3027,7 +3040,10 @@ function Test-SystemResetLogin([string]$HostIp, [string]$User, [string]$Pass) {
 # Same as Maintenance > Restart Device > Yes  (POST /config/misc, warm restart).
 # -Cool = the same page with its hidden "Force Cool Restart" box ticked (coolstart=on): a deeper restart that also
 # resets the switch hardware. Being tried at the Shop (2026-11-25) after two warm restarts hung COM3000s in the field.
-function Invoke-SystemReset([switch]$Cool) {
+function Invoke-SystemReset([switch]$Cool, [switch]$Auto) {
+    # Automatic callers pass -Auto. With the master switch on, refuse outright - this is the guarantee
+    # that no minute setting, duplicate line or stray code path can make the monitor reset on its own.
+    if ($Auto -and "$AutoResetsOff" -eq 'on') { Write-Log 'Automatic whole-COM3000 reset BLOCKED by master switch ($AutoResetsOff = on) - nothing was sent'; return }
     if (-not "$SystemResetHost".Trim()) { throw 'The whole COM3000 reset is not set up (run the installer).' }
     $body = if ($Cool) { 'coolstart=on&warm=' } else { 'warm=' }      # same order the browser sends the form
     [void](Invoke-SwitchRequest "http://$SystemResetHost/config/misc" $SystemResetUser (Unprotect-ResetPassword $SystemResetSecret) $body)
@@ -3187,6 +3203,9 @@ function Send-StatusReport($State, [hashtable]$Info) {
         page = $Info.Page; via = $Info.Via; paused = $Info.Paused; err = $Info.Err
         cards = @($Info.Cards); outN = $out.Count; lowN = [int]$Info.Low; out = @($out | Select-Object -First 25)
         watched = $Info.Watched; backup = $State.lastBackup; ver = $ScriptVersion
+        # whether this site can send ANY automatic reset. on=false means it never will.
+        autoReset = [ordered]@{ master = "$AutoResetsOff"; cardMin = [int]$CardResetMinutes; sysMin = [int]$SystemResetMinutes; backend = [bool]("$SystemResetHost".Trim()); on = ("$AutoResetsOff" -ne 'on' -and ([int]$CardResetMinutes -gt 0 -or ([int]$SystemResetMinutes -gt 0 -and [bool]("$SystemResetHost".Trim())))) }
+        pings = $(if ($script:PingStatus) { $script:PingStatus } else { [ordered]@{} })
         # (a card offline makes its EPG lines look wrong - don't show the EPG count until it's back)
         epgBad = $(if ("$($Info.Page)" -ne 'ok' -or @($Info.Cards | Where-Object { -not $_.up }).Count) { 0 } else { [int]$State.epgBad }); epgBadList = "$($State.epgBadList)"; sw = "$($State.cardSw)"; upt = "$($State.cardUp)"
         epgRef = $(if ("$EpgRefreshTime" -match '^\d\d:\d\d$' -and $State.epgRefAt) { [ordered]@{ at = $State.epgRefAt; ok = ($State.epgRefOk -eq 'ok') } } else { $null })
@@ -3666,11 +3685,13 @@ if ($Setup) {
         "`$BackupTime         = $(& $q $bkTime)        # daily backup time, 24-hour HH:mm (e.g. '03:00'), or 'off'"
         "`$EpgIp              = $(& $q $epgIpAns)        # EPG page address if not on the COM3000 ('' = same)"
         "`$DriveFolder        = $(& $q $drive)        # Google Drive folder for backups ('auto' = My Drive\COM3000 Backups\<site>)"
+        "`$AutoResetsOff      = $(& $q $(if ("$AutoResetsOff" -eq 'off') { 'off' } else { 'on' }))        # MASTER SWITCH: 'on' = NEVER auto-reset anything (card or whole COM3000), whatever the minutes say"
         "`$CardResetMinutes   = $(if ($null -ne $crm) { $crm } else { $CardResetMinutes })        # reset a card after this many minutes with no video (0 = off)"
         "`$SystemResetHost    = $(& $q $(if ($null -ne $srHost) { $srHost } else { $SystemResetHost }))        # COM3000 backend (WebStaX switch) for the whole-COM3000 reset ('' = off)"
         "`$SystemResetUser    = $(& $q $(if ($null -ne $srUser) { $srUser } else { $SystemResetUser }))        # backend username"
         "`$SystemResetSecret  = $(& $q $(if ($null -ne $srSecret) { $srSecret } else { $SystemResetSecret }))        # backend password, encrypted for this PC - change it with the installer"
         "`$SystemResetMinutes = $(if ($null -ne $srm) { $srm } else { $SystemResetMinutes })        # reset the whole COM3000 after a card is missing this many minutes (0 = off)"
+        "`$PingHosts          = @{ $((@($PingHosts.Keys | Sort-Object) | ForEach-Object { "$(& $q $_) = $(& $q $PingHosts[$_])" }) -join '; ') }        # extra devices to ping + alert on, name = address (e.g. 'QAM card' = '192.168.6.2')"
         "`$InternalStreams    = @{ $((@($streams.Keys | Sort-Object) | ForEach-Object { "$(& $q $_) = $(& $q $streams[$_])" }) -join '; ') }        # internal channel name = address VLC plays"
         "`$StatusReports      = $(& $q $(if ("$StatusReports" -eq 'off') { 'off' } else { 'on' }))        # send status reports for the COM3000 Dashboard: 'on' or 'off'"
         "`$RebootTime         = $(& $q $(if ($rbTime) { $rbTime } else { $RebootTime }))        # restart this PC every day at this time, 24-hour HH:mm (e.g. '04:30'), or 'off'"
@@ -4252,6 +4273,58 @@ function Test-Internet {
 }
 function Get-Gateway { try { return "$(@(Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction Stop | Sort-Object RouteMetric)[0].NextHop)" } catch { return '' } }
 function Test-Ping([string]$Ip) { if (-not $Ip) { return $false }; try { return ((New-Object Net.NetworkInformation.Ping).Send($Ip, 1500).Status -eq 'Success') } catch { return $false } }
+
+# Ping each device in $PingHosts and alert if one stops answering (up/down only). Same alert delay and
+# reminders as the cards. A single dropped packet is retried once so a blip doesn't cry wolf.
+function Check-PingHosts($s) {
+    $script:PingStatus = [ordered]@{}      # for the dashboard: name -> @{ ip; state = ok|down|skip }
+    if (-not $PingHosts -or @($PingHosts.Keys).Count -eq 0) { return }
+    $now = Get-Date
+    $pt = { param($t) $d = [datetime]::MinValue; [void][datetime]::TryParse("$t", $Inv, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$d); $d }
+    # addresses this PC has, so we only ping a device the PC can actually reach directly (same /24).
+    # This makes it safe to leave the setting on fleet-wide: a site that hasn't had the extra IP added
+    # just skips the check instead of false-alerting. Add the IP (e.g. 192.168.6.60/24) to switch it on.
+    $myNets = @()
+    try { $myNets = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | ForEach-Object { "$($_.IPAddress)" -replace '\.\d+$', '' }) } catch {}
+    foreach ($name in @($PingHosts.Keys)) {
+        $cands = @("$($PingHosts[$name])" -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if (-not $cands) { continue }
+        # only the candidates on a subnet this PC actually has (the others can't be reached from here)
+        $reach = @($cands | Where-Object { ($_ -replace '\.\d+$', '') -in $myNets })
+        if (-not $reach) {
+            $script:PingStatus[$name] = [ordered]@{ ip = ($cands -join ' / '); state = 'skip' }
+            if ($Test) { Write-Host ("  {0,-16}{1,-16}{2}" -f $name, ($cands -join ' / '), 'skipped - this PC has no address on that subnet') -ForegroundColor DarkGray }
+            $s.pingDown.Remove($name); $s.pingSent.Remove($name)   # clear any old state so it won't alert
+            continue
+        }
+        # UP if ANY candidate answers - a site uses one address or the other, never both
+        $answered = $null
+        foreach ($c in $reach) { if (Test-Ping $c) { $answered = $c; break } }
+        if (-not $answered) { Start-Sleep -Milliseconds 400; foreach ($c in $reach) { if (Test-Ping $c) { $answered = $c; break } } }
+        $up = [bool]$answered
+        $ipShown = if ($up) { $answered } else { ($reach -join ' / ') }
+        $script:PingStatus[$name] = [ordered]@{ ip = $ipShown; state = $(if ($up) { 'ok' } else { 'down' }) }
+        if ($Test) { Write-Host ("  {0,-16}{1,-16}{2}" -f $name, $ipShown, $(if ($up) { 'answers' } else { 'NO ANSWER' })) -ForegroundColor $(if ($up) { 'Green' } else { 'Red' }); continue }
+        if ($up) {
+            if ($s.pingDown[$name]) {
+                if ($s.pingSent[$name]) { Send-Alert "$name back online" "$name ($ipShown) answers again (was not answering since $((& $pt $s.pingDown[$name]).ToString('h:mm tt')))." 'default' 'white_check_mark' }
+                $s.pingDown.Remove($name); $s.pingSent.Remove($name)
+            }
+            continue
+        }
+        if (-not $s.pingDown[$name]) { $s.pingDown[$name] = $now.ToString('o') }
+        $mins = [int]($now - (& $pt $s.pingDown[$name])).TotalMinutes
+        if (-not $s.pingSent[$name]) {
+            if ($mins -ge $MinutesBeforeAlert) {
+                Send-Alert "$name not answering" "$name ($ipShown) has not answered a ping for $MinutesBeforeAlert+ minutes." 'urgent' 'rotating_light'
+                $s.pingSent[$name] = $now.ToString('o')
+            } else { Write-Log "$name ($ipShown) not answering $mins min - alert after $MinutesBeforeAlert min" }
+        } elseif ($ReminderMinutes -gt 0 -and ($now - (& $pt $s.pingSent[$name])).TotalMinutes -ge $ReminderMinutes) {
+            Send-Alert "$name still down" "$name ($ipShown) still not answering ($mins min)." 'high' 'warning'
+            $s.pingSent[$name] = $now.ToString('o')
+        }
+    }
+}
 if ("$NetRepair" -ne 'off' -and -not $ReadOnly -and -not $Test -and -not $Status) {
     Set-Step 'checking the internet'
     $now = Get-Date
@@ -4443,6 +4516,12 @@ function Invoke-DeviceChecks($s, [switch]$Defer) {
     }
 }
 
+# ---- extra ping alerts (e.g. the QAM card) - runs every cycle, page up or down ----
+$script:PingStatus = [ordered]@{}
+if ($Test) { Write-Host "`nExtra ping checks:" -ForegroundColor Cyan }
+Set-Step 'pinging extra devices'
+try { Check-PingHosts $state } catch { Write-Log "Ping check error: $(Get-CleanError $_)" }
+
 # ---- Overview page ----
 try {
     if ($Test) { Write-Host "`nLoading $PageUrl (can take up to a minute)..." -ForegroundColor Cyan }
@@ -4506,7 +4585,7 @@ try {
         } else {
             $state.sysResetDay = $today
             try {
-                Invoke-SystemReset
+                Invoke-SystemReset -Auto
                 $state.sysResetAt = $now.ToString('o'); $state.sysResetSlots = 'page'; $state.pdSince = ''
                 Write-Log 'Whole COM3000 reset sent: COM3000 page not reachable'; Add-ResetHistory 'whole' 'page' 'auto'
                 Send-Alert 'COM3000 reset sent' "The COM3000 page has been unreachable $SystemResetMinutes+ min (the card serving it may be out) - the whole COM3000 was reset. All channels will be off for several minutes; alerts are paused 10 minutes. (One automatic COM3000 reset per day.)" 'high' 'arrows_counterclockwise'
@@ -4838,7 +4917,7 @@ if ($backLines.Count -gt 0) {
 }
 
 # ---- Automatic card reset: card still there, but no video on its channels ----
-if (-not $ReadOnly -and -not $Test -and $CardResetMinutes -gt 0) {
+if (-not $ReadOnly -and -not $Test -and $CardResetMinutes -gt 0 -and "$AutoResetsOff" -ne 'on') {
     $now = Get-Date; $today = $now.ToString('yyyy-MM-dd')
     $parseT = { param($t) $d = [datetime]::MinValue; [void][datetime]::TryParse("$t", $Inv, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$d); $d }
     foreach ($sl in @($slotWatched.Keys | Sort-Object)) {
@@ -4922,7 +5001,7 @@ if (-not $ReadOnly -and -not $Test) {
         if ($gone.Count -and $state.sysResetDay -ne $today) {
             $state.sysResetDay = $today
             try {
-                Invoke-SystemReset
+                Invoke-SystemReset -Auto
                 $state.sysResetAt = $now.ToString('o'); $state.sysResetSlots = ($gone -join ',')
                 foreach ($sl in $gone) { $state.gnSince.Remove($sl) }
                 Write-Log "Whole COM3000 reset sent: card slot $($gone -join ', ') missing"; Add-ResetHistory 'whole' ($gone -join ' ') 'auto'
