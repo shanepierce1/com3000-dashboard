@@ -139,6 +139,12 @@ $SystemResetMinutes  = 0
 # $PingHosts = @{ 'QAM card' = '192.168.6.2, 192.168.6.18'; 'Streamer' = '192.168.3.200' }
 $PingHosts = @{ 'QAM card' = '192.168.6.2, 192.168.6.18' }
 
+# QUIET WINDOWS: stop the "Let's finish setting up your PC" nag after updates (the screen that parks
+# the PC waiting for a click), and keep Windows from rebooting for updates during the day. Updates still
+# download and install - they wait for the nightly reboot. Applied by the monitor's SYSTEM task, re-checked
+# once a day so it stays off even after a big Windows update turns it back on. 'off' = leave Windows alone.
+$QuietWindows = 'on'
+
 # DAILY BACKUP of the TuneAll "Current Tuning Table" and the EPG list.
 # One file per site, replaced with the latest copy each day.
 # Time of day as 24-hour HH:mm (e.g. '03:00'), or 'off'
@@ -318,7 +324,7 @@ $LogFile   = Join-Path $ScriptDir 'monitor.log'
 $PauseFile = Join-Path $ScriptDir 'paused-until.txt'
 # Version of this file - shown in Status, the 'monitor installed' alert and on the dashboard,
 # so you can tell which locations still have an older copy.
-$ScriptVersion = '2026-12-15e'
+$ScriptVersion = '2026-12-16a'
 $BackupDir       = Join-Path $env:PUBLIC 'Desktop\COM3000 Backups'
 $DriveTaskName   = 'COM3000 Backup to Google Drive'
 $DriveStatusFile = Join-Path $ScriptDir 'drive-copy-status.txt'
@@ -513,7 +519,7 @@ function Get-ChannelLabel($c) {
 }
 
 function Load-State {
-    $s = @{ counts = @{}; alerted = @{}; lastSent = @{}; labels = @{}; names = @{}; devices = @{}; missing = @{}; good = @{}; slotOf = @{}; pending = @{}; nvSince = @{}; resetDay = @{}; resetAt = @{}; gnSince = @{}; pingDown = @{}; pingSent = @{}; sysResetDay = ''; sysResetAt = ''; sysResetSlots = ''; sysSkipDay = ''; pdSince = ''; statusSig = ''; statusAt = ''; quiet = @{}; held = @{}; rainSince = ''; rainLast = ''; rainAlerted = ''; updCheckAt = ''; epgBad = 0; epgBadList = ''; epgCheckAt = ''; cardSw = ''; cardUp = ''; swCheckAt = ''; epgRefDay = ''; epgRefFails = 0; epgRefNext = ''; epgRefAt = ''; epgRefOk = ''; lastBackup = ''; netDown = ''; netCycle = ''; netCut = ''; netBootOk = ''; netStep = 0; netStepAt = ''; netReboot = ''; netTried = ''; clr = ''; settingsErrAlerted = ''; tsHistoryOn = ''; backupFails = 0; backupAlerted = ''; failCount = 0; failAlerted = $false }
+    $s = @{ counts = @{}; alerted = @{}; lastSent = @{}; labels = @{}; names = @{}; devices = @{}; missing = @{}; good = @{}; slotOf = @{}; pending = @{}; nvSince = @{}; resetDay = @{}; resetAt = @{}; gnSince = @{}; pingDown = @{}; pingSent = @{}; quietAt = ''; sysResetDay = ''; sysResetAt = ''; sysResetSlots = ''; sysSkipDay = ''; pdSince = ''; statusSig = ''; statusAt = ''; quiet = @{}; held = @{}; rainSince = ''; rainLast = ''; rainAlerted = ''; updCheckAt = ''; epgBad = 0; epgBadList = ''; epgCheckAt = ''; cardSw = ''; cardUp = ''; swCheckAt = ''; epgRefDay = ''; epgRefFails = 0; epgRefNext = ''; epgRefAt = ''; epgRefOk = ''; lastBackup = ''; netDown = ''; netCycle = ''; netCut = ''; netBootOk = ''; netStep = 0; netStepAt = ''; netReboot = ''; netTried = ''; clr = ''; settingsErrAlerted = ''; tsHistoryOn = ''; backupFails = 0; backupAlerted = ''; failCount = 0; failAlerted = $false }
     if (Test-Path $StateFile) {
         try {
             $j = Get-Content $StateFile -Raw | ConvertFrom-Json
@@ -548,6 +554,7 @@ function Load-State {
             $s.cardSw        = [string]$j.cardSw
             $s.cardUp        = [string]$j.cardUp
             $s.swCheckAt     = [string]$j.swCheckAt
+            $s.quietAt       = [string]$j.quietAt
             $s.netStep       = [int]$j.netStep
             $s.netStepAt     = [string]$j.netStepAt
             $s.netReboot     = [string]$j.netReboot
@@ -4276,6 +4283,37 @@ function Test-Ping([string]$Ip) { if (-not $Ip) { return $false }; try { return 
 
 # Ping each device in $PingHosts and alert if one stops answering (up/down only). Same alert delay and
 # reminders as the cards. A single dropped packet is retried once so a blip doesn't cry wolf.
+# Stop the post-update "finish setting up your PC" nag and keep update reboots out of the daytime, so an
+# unattended PC never parks waiting for a click. Runs as SYSTEM. Only writes a value when it's wrong, and
+# logs just what it changed. The nag/suggestion keys live in each user's hive, so we set them for the
+# logged-in (auto-login) account via HKEY_USERS; the reboot/active-hours keys are machine-wide (HKLM).
+function Apply-QuietWindows {
+    $script:qwChanged = @()
+    $setv = {
+        param($path, $name, $val)
+        try {
+            if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
+            $cur = (Get-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue).$name
+            if ("$cur" -ne "$val") { New-ItemProperty -Path $path -Name $name -Value $val -PropertyType DWord -Force | Out-Null; $script:qwChanged += 1 }
+        } catch {}
+    }
+    # machine-wide: Active Hours 5 AM - 11 PM (reboots only 11 PM - 5 AM), don't auto-adjust, don't reboot while logged on
+    & $setv 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'SmartActiveHoursState' 0
+    & $setv 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'ActiveHoursStart' 5
+    & $setv 'HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'ActiveHoursEnd' 23
+    & $setv 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAutoRebootWithLoggedOnUsers' 1
+    # per logged-in user hive: the finish-setup nag + suggestion pop-ups
+    try {
+        Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction Stop | Where-Object { $_.Name -match 'S-1-5-21-[0-9-]+$' } | ForEach-Object {
+            $b = "Registry::$($_.Name)"
+            & $setv "$b\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement" 'ScoobeSystemSettingEnabled' 0
+            $cdm = "$b\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+            foreach ($n in 'SubscribedContent-310093Enabled', 'SubscribedContent-338389Enabled', 'SubscribedContent-338388Enabled', 'SystemPaneSuggestionsEnabled', 'SoftLandingEnabled') { & $setv $cdm $n 0 }
+        }
+    } catch {}
+    if ($script:qwChanged.Count) { Write-Log "Quiet Windows: applied $($script:qwChanged.Count) setting(s) (finish-setup nag off, update reboots kept to 11 PM - 5 AM)." }
+}
+
 function Check-PingHosts($s) {
     $script:PingStatus = [ordered]@{}      # for the dashboard: name -> @{ ip; state = ok|down|skip }
     if (-not $PingHosts -or @($PingHosts.Keys).Count -eq 0) { return }
@@ -4451,6 +4489,16 @@ if ("$AutoUpdate" -ne 'off' -and "$UpdateUrl" -match '^https://' -and -not $Read
                 }
             }
         } catch { Write-Log "Update check skipped: $(Get-CleanError $_)" }
+    }
+}
+
+# ---- Quiet Windows (once a day): no finish-setup nag, no daytime update reboots ----
+if ("$QuietWindows" -ne 'off' -and -not $ReadOnly -and -not $Test -and -not $Status) {
+    $lastQw = [datetime]::MinValue; [void][datetime]::TryParse("$($state.quietAt)", $Inv, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$lastQw)
+    if (((Get-Date) - $lastQw).TotalHours -ge 24) {
+        Set-Step 'keeping Windows quiet'
+        Apply-QuietWindows
+        $state.quietAt = (Get-Date).ToString('o'); Save-State $state
     }
 }
 
